@@ -975,6 +975,8 @@ my $COMP_CACHE                = "cache";
 my $COMP_HITS                 = "request_hits";
 # item match counter
 my $COMP_MATCHES              = "matches";
+# per-type AND logic: types listed here require all their conditions to be true
+my $COMP_REQUIRE_ALL_TRUE_TYPES = "require_all_true_types";
 # separator
 my $COMP_SEPARATOR            = "[=\~\<\>]=|[\<\>]|[=\!][=\~\<\>]|=";
 # macros
@@ -993,7 +995,7 @@ my $COMP_DATECALC             = "($COMP_DATE|$COMP_TIME|$COMP_DAYS|$COMP_MONTHS)
 # these items allow whitespace-or-comma-separated values
 my $COMP_CSV                  = "($COMP_NETWORK_CIDRS|$COMP_RBL_KEY|$COMP_RHSBL_KEY|$COMP_RHSBL_KEY_CLIENT|$COMP_RHSBL_KEY_HELO|$COMP_RHSBL_KEY_SENDER|$COMP_RHSBL_KEY_RCLIENT|$COMP_DATECALC)";
 # dont treat these as lists
-my $COMP_SINGLE               = "($COMP_ID|$COMP_CACHE|$COMP_SCORES|$COMP_RBL_CNT|$COMP_RHSBL_CNT)";
+my $COMP_SINGLE               = "($COMP_ID|$COMP_CACHE|$COMP_SCORES|$COMP_RBL_CNT|$COMP_RHSBL_CNT|$COMP_REQUIRE_ALL_TRUE_TYPES)";
 
 # date tools
 my %months = (
@@ -2511,6 +2513,7 @@ sub compare_item {
     my($now,$mykey,$mymask,$mymin,$myitem,$request) = @_;
     my($val,$var,$cmp,$neg,$myresult,$postfwd_compare_proc);
     my($rcount) = 0;
+    my($items_evaluated) = 0;
     $mymin ||= 1;
 
     #
@@ -2542,6 +2545,7 @@ sub compare_item {
 	if ( $var = devar_item ($cmp,$val,$myitem,$request) ) {
 		$val = $var; $val =~ s/([^-_@\.\w\s])/\\$1/g unless ($cmp eq '==');
 	};
+	$items_evaluated++;
 	$myresult = &{$postfwd_compare{$postfwd_compare_proc}}($cmp,$val,$myitem,$request);
 	log_info ("match $mykey:  ".($myresult ? "TRUE" : "FALSE")) if wantsdebug (qw[ all thisrequest ]);
 	if ($neg) {
@@ -2549,12 +2553,21 @@ sub compare_item {
 		log_info ("negate match $mykey:  ".($myresult ? "TRUE" : "FALSE")) if wantsdebug (qw[ all thisrequest ]);
 	};
 	$rcount++ if $myresult;
-	$myresult = not($mymin eq 'all');
-	$myresult = ( $rcount >= $mymin ) if $myresult;
-	log_info ("count $mykey:  request=$rcount  minimum: $mymin  result: ".($myresult ? "TRUE" : "FALSE")) if wantsdebug (qw[ all thisrequest ]);
-	last ITEM if $myresult;
+	if ($mymin eq 'all') {
+		# AND mode: keep iterating all items, do not short-circuit
+		log_info ("count $mykey:  matched=$rcount  evaluated=$items_evaluated  minimum=all") if wantsdebug (qw[ all thisrequest ]);
+	} else {
+		$myresult = ( $rcount >= $mymin );
+		log_info ("count $mykey:  request=$rcount  minimum: $mymin  result: ".($myresult ? "TRUE" : "FALSE")) if wantsdebug (qw[ all thisrequest ]);
+		last ITEM if $myresult;
+	};
     };
-    $myresult = $rcount if ($myresult or ($mymin eq 'all'));
+    if ($mymin eq 'all') {
+	$myresult = ($rcount == $items_evaluated) ? ($items_evaluated > 0 ? $rcount : 1) : 0;
+	log_info ("count-all $mykey:  matched=$rcount  total=$items_evaluated  result: ".($myresult ? "TRUE" : "FALSE")) if wantsdebug (qw[ all thisrequest ]);
+    } else {
+	$myresult = $rcount if $myresult;
+    };
     return $myresult;
 };
 
@@ -2585,6 +2598,10 @@ sub compare_rule {
     my($ownres,$ownsel,$bgsock) = undef;
     my %ownsock  = ();
     my @ownready = ();
+    my %types_with_and_logic = ();
+    if (defined $Rules[$index]{$COMP_REQUIRE_ALL_TRUE_TYPES}) {
+        %types_with_and_logic = map { $_ => 1 } split /\s*,\s*/, $Rules[$index]{$COMP_REQUIRE_ALL_TRUE_TYPES};
+    };
 
     log_info ("[RULES] rule: $index, id: $Rules[$index]{$COMP_ID}, items: '".((@ruleitems) ? join ';', @ruleitems: '')."'") if wantsdebug (qw[ all thisrequest ]);
 
@@ -2599,6 +2616,7 @@ sub compare_rule {
 	next ITEM if ( (($mykey eq $COMP_RBL_CNT) or ($mykey eq $COMP_RHSBL_CNT)) );
 	next ITEM if ( (($mykey eq $COMP_RBL_KEY) or ($mykey eq $COMP_RHSBL_KEY)) );
 	next ITEM if ( ($mykey eq $COMP_RHSBL_KEY_RCLIENT) or ($mykey eq $COMP_RHSBL_KEY_CLIENT) or ($mykey eq $COMP_RHSBL_KEY_SENDER) or ($mykey eq $COMP_RHSBL_KEY_HELO) );
+	next ITEM if ($mykey eq $COMP_REQUIRE_ALL_TRUE_TYPES);
 
 	# integration at this point enables redefining scores within ruleset
 	if ($mykey eq $COMP_SCORES) {
@@ -2610,7 +2628,8 @@ sub compare_rule {
 			? $date
 			# default: compare against request attribute
 			: $request->{$mykey};
-		$myresult[0] = ($res = compare_item($now, $mykey, $Rules[$index]{$mykey}, $num, ((defined $val) ? $val : ''), $request)) ? ($myresult[0] + $res) : 0;
+		my $mymin_for_type = (exists $types_with_and_logic{$mykey}) ? 'all' : $num;
+		$myresult[0] = ($res = compare_item($now, $mykey, $Rules[$index]{$mykey}, $mymin_for_type, ((defined $val) ? $val : ''), $request)) ? ($myresult[0] + $res) : 0;
 	};
 	last ITEM unless ($myresult[0] > 0);
     };
